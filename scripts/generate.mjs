@@ -206,16 +206,45 @@ function toWeeks(days) {
   }
   return weeks;
 }
+// Logged-in view: with the owner's token (classic PAT, scopes repo + read:user)
+// GraphQL returns the same private/org contributions the owner sees on GitHub.
+async function gqlYear(from, to) {
+  const r = await gql(`query($l:String!,$f:DateTime,$t:DateTime){ user(login:$l){ contributionsCollection(from:$f,to:$t){
+    contributionCalendar{ weeks{ contributionDays{ date contributionCount contributionLevel } } } } } }`,
+    { l: LOGIN, f: from ?? null, t: to ?? null });
+  return r.user.contributionsCollection.contributionCalendar.weeks.flatMap((w) =>
+    w.contributionDays.map((d) => ({ date: d.date, count: d.contributionCount, level: LEVEL[d.contributionLevel] })));
+}
+// keep, per day, whichever source saw more (public page vs. token)
+function merge(a, b) {
+  const m = new Map(a.map((d) => [d.date, d]));
+  for (const d of b) { const o = m.get(d.date); if (!o || d.count > o.count) m.set(d.date, d); }
+  return [...m.values()].sort((x, y) => x.date.localeCompare(y.date));
+}
+function relevel(days) { // GraphQL levels are per-query; recompute quartiles on the merged year
+  const nz = days.map((d) => d.count).filter((c) => c > 0).sort((x, y) => x - y);
+  const q = (p) => nz[Math.min(nz.length - 1, Math.floor(p * nz.length))] ?? 1;
+  const [q1, q2, q3] = [q(.25), q(.5), q(.75)];
+  return days.map((d) => ({ ...d, level: d.count === 0 ? 0 : d.count <= q1 ? 1 : d.count <= q2 ? 2 : d.count <= q3 ? 3 : 4 }));
+}
 async function realData() {
   const yearsQ = await gql(`query($l:String!){ user(login:$l){ contributionsCollection{ contributionYears } } }`, { l: LOGIN });
   const years = yearsQ.user.contributionsCollection.contributionYears;
-  const last = await scrapeRange();
-  if (!last.length) throw new Error("calendar page format changed: no days found");
+  const useToken = Boolean(process.env.PROFILE_TOKEN);
+  let last = await scrapeRange().catch(() => []);
+  if (useToken) last = merge(last, await gqlYear());
+  if (!last.length) throw new Error("no contribution data");
+  const today = new Date().toISOString().slice(0, 10);
+  last = relevel(last.filter((d) => d.date <= today));
   const all = new Map();
-  for (const y of years) for (const d of await scrapeRange(`${y}-01-01`, `${y}-12-31`)) all.set(d.date, d.count);
+  for (const y of years) {
+    let days = await scrapeRange(`${y}-01-01`, `${y}-12-31`).catch(() => []);
+    if (useToken) days = merge(days, await gqlYear(`${y}-01-01T00:00:00Z`, `${y}-12-31T23:59:59Z`));
+    for (const d of days) all.set(d.date, d.count);
+  }
   for (const d of last) all.set(d.date, d.count);
   const yearTotal = last.reduce((s, d) => s + d.count, 0);
-  console.log(`last 12 months: ${yearTotal} · days: ${last.length} · years: ${years.join(",")}`);
+  console.log(`token: ${useToken} · last 12 months: ${yearTotal} · years: ${years.join(",")}`);
   return { weeks: toWeeks(last), yearTotal, allDays: [...all.entries()].sort() };
 }
 function mockData() {
